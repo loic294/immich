@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - external-library-api
+      - main
 
 permissions:
   contents: read
@@ -17,6 +17,34 @@ env:
   IMAGE: ghcr.io/loic294/immich-server
 
 jobs:
+  validate:
+    name: Validate custom library behavior
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: immich-app/devtools/actions/use-mise@e92a4508ccceb1df90266909c3d6a11346af1ca3
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build server dependencies
+        run: |
+          mise //server:install
+          mise //:plugins
+          mise //native:node:build
+      - name: Validate server
+        run: |
+          mise //server:check
+          mise //server:lint
+          mise //server:format
+          mise //server:test --run src/services/library.service.spec.ts src/services/queue.service.spec.ts src/services/system-config.service.spec.ts src/controllers/library.controller.spec.ts src/controllers/config.controller.spec.ts src/controllers/index.spec.ts
+          mise //server:test-medium --run test/medium/specs/services/library.service.spec.ts test/medium/specs/repositories/library.repository.spec.ts
+      - name: Validate web settings
+        run: |
+          mise //web:install
+          mise //web:check
+          mise //web:format
+          mise //web:test --run src/routes/admin/system-settings/page.spec.ts
+
   build:
     name: Build ${{ matrix.arch }}
     strategy:
@@ -48,7 +76,7 @@ jobs:
           file: server/Dockerfile
           platforms: linux/${{ matrix.arch }}
           build-args: |
-            BUILD_ID=external-library-api-v1
+            BUILD_ID=external-library-api-v4.0.1
             BUILD_IMAGE=${{ env.IMAGE }}
             BUILD_SOURCE_REF=${{ github.ref_name }}
             BUILD_SOURCE_COMMIT=${{ github.sha }}
@@ -56,6 +84,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=4.0.1-external-library-api
           cache-from: type=gha,scope=external-library-api-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=external-library-api-${{ matrix.arch }}
       - name: Save digest
@@ -73,7 +102,7 @@ jobs:
 
   publish:
     name: Publish multi-platform image
-    needs: build
+    needs: [build, validate]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -99,7 +128,33 @@ jobs:
             sources+=("$IMAGE@sha256:$digest")
           done
           docker buildx imagetools create \
-            --tag "$IMAGE:external-library-api-v1" \
-            --tag "$IMAGE:external-library-api-$GITHUB_SHA" \
+            --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
+            --annotation "index:org.opencontainers.image.version=4.0.1-external-library-api" \
+            --tag "$IMAGE:external-library-api-v4.0.1" \
+            --tag "$IMAGE:external-library-api-v4.0.1-$GITHUB_SHA" \
             "${sources[@]}"
-          docker buildx imagetools inspect "$IMAGE:external-library-api-v1"
+          docker buildx imagetools inspect "$IMAGE:external-library-api-v4.0.1"
+      - name: Verify published image startup
+        run: |
+          docker network create immich-smoke
+          docker run -d --name immich-smoke-database --network immich-smoke \
+            -e POSTGRES_PASSWORD=postgres -e POSTGRES_USER=postgres -e POSTGRES_DB=immich \
+            ghcr.io/immich-app/postgres:14-vectorchord0.4.3@sha256:dbf18b3ffea4a81434c65b71e20d27203baf903a0275f4341e4c16dfd901fd67
+          docker run -d --name immich-smoke-redis --network immich-smoke valkey/valkey:9
+          docker run -d --name immich-smoke-server --network immich-smoke \
+            -e DB_HOSTNAME=immich-smoke-database -e DB_PASSWORD=postgres \
+            -e DB_USERNAME=postgres -e DB_DATABASE_NAME=immich \
+            -e REDIS_HOSTNAME=immich-smoke-redis \
+            -p 127.0.0.1:2283:2283 "$IMAGE:external-library-api-v4.0.1-$GITHUB_SHA"
+          for attempt in $(seq 1 90); do
+            if curl --fail --silent http://127.0.0.1:2283/api/server/ping; then
+              break
+            fi
+            sleep 2
+          done
+          curl --fail --silent http://127.0.0.1:2283/api/server/version |
+            jq --exit-status '.major == 4 and .minor == 0 and .patch == 1'
+      - name: Show startup logs
+        if: always()
+        run: docker logs --tail 150 immich-smoke-server

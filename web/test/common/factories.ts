@@ -62,6 +62,14 @@ const preferences = (overrides: Partial<UserPreferencesResponseDto> = {}): UserP
   cast: { gCastEnabled: false },
   download: { archiveSize: 4_294_967_296, includeEmbeddedVideos: false },
   emailNotifications: { albumInvite: true, albumUpdate: true, enabled: true },
+  appriseNotifications: {
+    albumInvite: true,
+    albumUpdate: true,
+    enabled: false,
+    urls: [],
+    useServerConfig: false,
+    tag: '',
+  },
   folders: { enabled: false, sidebarWeb: false },
   memories: { enabled: true, duration: 5, sidebarWeb: false },
   people: { enabled: true, sidebarWeb: false, updateStrategy: PersonUpdateStrategy.Everyone },
@@ -97,6 +105,7 @@ const memories = (assets: AssetResponseDto[], years: MemoryYearSpec[], seed = 42
 };
 
 export const validThumbhash = '1QcSHQRnh493V4dIh4eXh1h4kJUI';
+export const editedThumbhash = '3OcRJYB4d3h/iIeHeEh3eIhw+j3A';
 
 const asset = (overrides: Partial<AssetResponseDto> = {}): AssetResponseDto => {
   const index = assetIndex++;
@@ -218,6 +227,7 @@ const album = ({
     updatedAt: createdAt,
     hasSharedLink: false,
     isActivityEnabled: true,
+    isPinned: false,
     shared: members.length > 1,
     order: AssetOrder.Desc,
     ...overrides,

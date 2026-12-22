@@ -1,4 +1,4 @@
-import { adminUserId, factory, type TimelineConfig } from '#test/common/factories.ts';
+import { adminUserId, editedThumbhash, factory, type TimelineConfig } from '#test/common/factories.ts';
 import { SeededRandom } from '#test/common/helpers.ts';
 import { payload } from '#test/common/payloads.ts';
 import type { Call, ResponseOf } from '#test/common/types.ts';
@@ -18,7 +18,10 @@ import {
   type ActivityCreateDto,
   type ActivityResponseDto,
   type AdminConfigDto,
+  type AdminConfigFieldDto,
+  type AlbumContributionResponseDto,
   type AlbumResponseDto,
+  type AlbumUserRole,
   type ApiKeyResponseDto,
   type AssetBulkUpdateDto,
   type AssetEditActionItemResponseDto,
@@ -94,6 +97,8 @@ export type TimelineFilter = {
   visibility?: AssetVisibility;
   order?: AssetOrder;
   withStacked?: boolean;
+  withCoordinates?: boolean;
+  hasCoordinates?: boolean;
   personId?: string;
 };
 
@@ -123,6 +128,7 @@ export type SuggestionFilter = {
 
 export type MemoryFilter = {
   id?: string;
+  isSaved?: boolean;
   page?: number;
   size?: number;
 };
@@ -139,6 +145,9 @@ const toWorkflowSteps = (steps: WorkflowStepDto[]) =>
   steps.map(({ method, config, enabled }) => ({ method, config, enabled }));
 
 const hiddenVisibilities = new Set<AssetVisibility>([AssetVisibility.Hidden, AssetVisibility.Locked]);
+
+const hasCoordinates = ({ exifInfo }: AssetResponseDto) =>
+  typeof exifInfo?.latitude === 'number' && typeof exifInfo.longitude === 'number';
 
 const suggestionFields: Record<SearchSuggestionType, keyof ExifResponseDto> = {
   [SearchSuggestionType.Country]: 'country',
@@ -160,11 +169,15 @@ export class MockData {
   readonly publicConfig = payload.publicConfig();
   readonly userConfig = payload.userConfig();
   readonly serverFeatures = payload.serverFeatures();
+  readonly futoBackupsIntegrations = payload.futoBackupsIntegrations();
+  readonly futoBackupsStatus = payload.futoBackupsStatus();
+  readonly futoBackupsFeatures = payload.futoBackupsFeatures();
   readonly aboutInfo = payload.aboutInfo();
   readonly storage = payload.storage();
   readonly versionHistory = payload.versionHistory();
   readonly mediaTypes = payload.mediaTypes();
   adminConfig = payload.adminConfig();
+  adminConfigFields: AdminConfigFieldDto[] = [];
   readonly serverVersion = payload.serverVersion();
   readonly queues = payload.queues();
   readonly notifications = payload.notifications();
@@ -297,7 +310,7 @@ export class MockData {
     };
   }
 
-  signUpAdmin(dto: { email: string; name: string }) {
+  signUpAdmin(dto: { email: string; name: string | null }) {
     Object.assign(this.user, { email: dto.email, name: dto.name, isAdmin: true });
     this.serverConfig.isInitialized = true;
     return this.user;
@@ -393,7 +406,7 @@ export class MockData {
     const all = this.getPeople().filter(
       (person) =>
         (isHidden === undefined || person.isHidden === isHidden) &&
-        (name === undefined || unaccent(person.name).includes(unaccent(name))),
+        (name === undefined || unaccent(person.name ?? '').includes(unaccent(name))),
     );
     const people = withHidden || isHidden !== undefined ? all : all.filter((person) => !person.isHidden);
     return {
@@ -409,7 +422,7 @@ export class MockData {
     return this.getPeople().filter(
       (person) =>
         (withHidden || !person.isHidden) &&
-        (unaccent(person.name).startsWith(query) || unaccent(person.name).includes(` ${query}`)),
+        (unaccent(person.name ?? '').startsWith(query) || unaccent(person.name ?? '').includes(` ${query}`)),
     );
   }
 
@@ -530,6 +543,16 @@ export class MockData {
     };
   }
 
+  albumContributions(albumId: string): AlbumContributionResponseDto[] {
+    const counts = new Map<string, number>();
+    for (const asset of this.timelineAssets({ albumId })) {
+      counts.set(asset.ownerId, (counts.get(asset.ownerId) ?? 0) + 1);
+    }
+    return Array.from(counts, ([userId, assetCount]) => ({ userId, assetCount })).sort(
+      (a, b) => b.assetCount - a.assetCount,
+    );
+  }
+
   timelineAssets(filter: TimelineFilter = {}) {
     const members = filter.albumId === undefined ? undefined : (this.albumAssets.get(filter.albumId) ?? new Set());
     const isTrashed = filter.isTrashed ?? false;
@@ -544,6 +567,7 @@ export class MockData {
             : asset.visibility === filter.visibility) &&
           asset.isTrashed === isTrashed &&
           (filter.isFavorite === undefined || asset.isFavorite === filter.isFavorite) &&
+          (filter.hasCoordinates === undefined || hasCoordinates(asset) === filter.hasCoordinates) &&
           (filter.personId === undefined || !!asset.people?.some((person) => person.id === filter.personId)) &&
           (!filter.withStacked || !asset.stack || asset.stack.primaryAssetId === asset.id),
       )
@@ -808,6 +832,19 @@ export class MockData {
     return true;
   }
 
+  updateAlbumUser(albumId: string, userId: string, role: AlbumUserRole) {
+    const album = this.albums.get(albumId);
+    if (!album?.albumUsers.some(({ user }) => user.id === userId)) {
+      return false;
+    }
+
+    const albumUsers = album.albumUsers.map((albumUser) =>
+      albumUser.user.id === userId ? { ...albumUser, role } : albumUser,
+    );
+    this.albums.set(albumId, { ...album, albumUsers });
+    return true;
+  }
+
   addDuplicates(assets: AssetResponseDto[]) {
     const duplicateId = crypto.randomUUID();
     for (const asset of assets) {
@@ -933,7 +970,11 @@ export class MockData {
 
       const existing = asset.tags ?? [];
       const added = tags.filter((tag) => existing.every(({ id }) => id !== tag.id));
-      count += added.length;
+      if (added.length === 0) {
+        continue;
+      }
+
+      count++;
       this.assets.set(assetId, { ...asset, tags: [...existing, ...added] });
     }
     return count;
@@ -1324,7 +1365,7 @@ export class MockData {
 
   mapMarkers(albumId?: string): MapMarkerResponseDto[] {
     return this.timelineAssets({ albumId })
-      .filter((asset) => typeof asset.exifInfo?.latitude === 'number' && typeof asset.exifInfo.longitude === 'number')
+      .filter((asset) => hasCoordinates(asset))
       .map((asset) => ({
         id: asset.id,
         lat: asset.exifInfo!.latitude!,
@@ -1377,6 +1418,10 @@ export class MockData {
       country: bucket.map((asset) => asset.exifInfo?.country ?? null),
       visibility: bucket.map((asset) => asset.visibility),
       stack: bucket.map((asset) => (asset.stack ? [asset.stack.id, String(asset.stack.assetCount)] : null)),
+      ...(filter.withCoordinates && {
+        latitude: bucket.map((asset) => asset.exifInfo?.latitude ?? null),
+        longitude: bucket.map((asset) => asset.exifInfo?.longitude ?? null),
+      }),
     };
   }
 
@@ -1439,7 +1484,7 @@ export class MockData {
       assetId,
       edits.map((edit) => factory.assetEdit(edit)),
     );
-    this.assets.set(assetId, { ...asset, isEdited: true });
+    this.assets.set(assetId, { ...asset, isEdited: true, thumbhash: editedThumbhash });
     return this.getAssetEdits(assetId);
   }
 
@@ -1502,11 +1547,22 @@ export class MockData {
     }
   }
 
-  memoryList({ id, page = 1, size = 250 }: MemoryFilter = {}) {
+  memoryList({ id, isSaved, page = 1, size = 250 }: MemoryFilter = {}) {
     const memories = [...this.memories.values()]
       .filter((memory) => id === undefined || memory.id === id)
+      .filter((memory) => isSaved === undefined || memory.isSaved === isSaved)
       .sort((a, b) => b.memoryAt.localeCompare(a.memoryAt));
     return memories.slice((page - 1) * size, page * size);
+  }
+
+  removeMemoryAssets(id: string, assetIds: string[]) {
+    const memory = this.memories.get(id);
+    if (!memory) {
+      return;
+    }
+    const ids = new Set(assetIds);
+    this.memories.set(id, { ...memory, assets: memory.assets.filter((asset) => !ids.has(asset.id)) });
+    return assetIds.map((assetId) => ({ id: assetId, success: true }));
   }
 
   deleteMemory(id: string) {
@@ -1530,15 +1586,18 @@ export class MockData {
     return updated;
   }
 
-  searchAssets(dto: Pick<MetadataSearchDto, 'visibility' | 'isFavorite' | 'size'>): SearchResponseDto {
-    const items = this.timelineAssets({ visibility: dto.visibility, isFavorite: dto.isFavorite ?? undefined }).slice(
-      0,
-      dto.size ?? 250,
-    );
+  searchAssets(dto: Pick<MetadataSearchDto, 'visibility' | 'isFavorite' | 'page' | 'size'>): SearchResponseDto {
+    const { page = 1, size = 250 } = dto;
+    const matches = this.timelineAssets({ visibility: dto.visibility, isFavorite: dto.isFavorite ?? undefined });
+    const items = matches.slice((page - 1) * size, page * size);
+    const nextPage = matches.length > page * size ? String(page + 1) : null;
     return {
-      albums: { total: 0, count: 0, items: [], facets: [] },
-      assets: { total: items.length, count: items.length, items, facets: [], nextPage: null, nextCursor: null },
+      assets: { count: items.length, items, nextPage, nextCursor: null },
     };
+  }
+
+  searchLargeAssets() {
+    return this.timelineAssets().sort((a, b) => (b.exifInfo?.fileSizeInByte ?? 0) - (a.exifInfo?.fileSizeInByte ?? 0));
   }
 
   searchSuggestions({ $type, country, state, make, model, includeNull }: SuggestionFilter) {
@@ -1578,5 +1637,19 @@ export class MockData {
       }
     }
     return [...byCity.values()];
+  }
+
+  uniqueOriginalPaths() {
+    const folders = this.timelineAssets({ visibility: AssetVisibility.Timeline }).map(({ originalPath }) =>
+      originalPath.slice(0, originalPath.lastIndexOf('/')),
+    );
+    return [...new Set(folders)].sort((a, b) => a.localeCompare(b));
+  }
+
+  assetsByOriginalPath(path: string) {
+    const folder = `/${path.replaceAll(/^\/+|\/+$/g, '')}`;
+    return this.timelineAssets({ visibility: AssetVisibility.Timeline })
+      .filter(({ originalPath }) => originalPath.slice(0, originalPath.lastIndexOf('/')) === folder)
+      .sort((a, b) => a.originalFileName.localeCompare(b.originalFileName));
   }
 }

@@ -2,12 +2,11 @@
   import SettingAccordion from '#lib/components/shared-components/settings/SettingAccordion.svelte';
   import SettingInputField from '#lib/components/shared-components/settings/SettingInputField.svelte';
   import SettingSwitch from '#lib/components/shared-components/settings/SettingSwitch.svelte';
-  import SettingButtonsRow from '#lib/components/shared-components/settings/SystemConfigButtonRow.svelte';
+  import SystemConfigButtonRow from '#lib/components/shared-components/settings/SystemConfigButtonRow.svelte';
   import { SettingInputFieldType } from '#lib/constants.ts';
   import FormatMessage from '#lib/elements/FormatMessage.svelte';
-  import { featureFlagsManager } from '#lib/managers/feature-flags-manager.svelte.ts';
   import { createPreloadedQuery } from '#lib/queries/client.ts';
-  import { getAdminConfigQuery } from '#lib/queries/config-admin.query.ts';
+  import { createAdminConfigField, getAdminConfigQuery } from '#lib/queries/config-admin.query.ts';
   import { LibrarySharedLinkPolicy } from '@immich/sdk';
   import { Link } from '@immich/ui';
   import { cloneDeep } from 'lodash-es';
@@ -18,8 +17,9 @@
   const query = createPreloadedQuery(getAdminConfigQuery);
   const config = $derived(query.data);
 
-  const disabled = $derived(featureFlagsManager.value.configFile);
   let configToEdit = $state(cloneDeep(config));
+
+  const cronField = createAdminConfigField(() => 'library.scan.cronExpression');
 
   let cronExpressionOptions = $derived([
     { text: $t('interval.night_at_midnight'), value: '0 0 * * *' },
@@ -55,7 +55,7 @@
           <div class="ms-4 mt-4 flex flex-col gap-4">
             <SettingSwitch
               title={$t('admin.library_watching_enable_description')}
-              {disabled}
+              key="library.watch.enabled"
               bind:checked={configToEdit.library.watch.enabled}
             />
           </div>
@@ -69,13 +69,13 @@
           <div class="ms-4 mt-4 flex flex-col gap-4">
             <SettingSwitch
               title={$t('admin.library_scanning_enable_description')}
-              {disabled}
+              key="library.scan.enabled"
               bind:checked={configToEdit.library.scan.enabled}
             />
 
             <SettingSelect
               options={cronExpressionOptions}
-              disabled={disabled || !configToEdit.library.scan.enabled}
+              disabled={!configToEdit.library.scan.enabled || cronField.isLocked}
               name="expression"
               label={$t('admin.cron_expression_presets')}
               bind:value={configToEdit.library.scan.cronExpression}
@@ -84,8 +84,9 @@
             <SettingInputField
               inputType={SettingInputFieldType.TEXT}
               required={true}
-              disabled={disabled || !configToEdit.library.scan.enabled}
+              disabled={!configToEdit.library.scan.enabled}
               label={$t('admin.cron_expression')}
+              key="library.scan.cronExpression"
               bind:value={configToEdit.library.scan.cronExpression}
               isEdited={configToEdit.library.scan.cronExpression !== config.library.scan.cronExpression}
             >
@@ -116,27 +117,28 @@
               <SettingSwitch
                 title={$t('admin.library_file_management_enable')}
                 subtitle={$t('admin.library_file_management_enable_description')}
-                {disabled}
+                key="library.fileManagement.enabled"
                 bind:checked={configToEdit.library.fileManagement.enabled}
               />
               <SettingSwitch
                 title={$t('admin.library_move_ownership')}
                 subtitle={$t('admin.library_move_ownership_description')}
-                disabled={disabled || !configToEdit.library.fileManagement.enabled}
+                key="library.fileManagement.allowOwnershipTransfer"
+                disabled={!configToEdit.library.fileManagement.enabled}
                 bind:checked={configToEdit.library.fileManagement.allowOwnershipTransfer}
               />
               <SettingSwitch
                 title={$t('admin.library_move_album_editor')}
                 subtitle={$t('admin.library_move_album_editor_description')}
-                disabled={disabled ||
-                  !configToEdit.library.fileManagement.enabled ||
+                key="library.fileManagement.addAlbumEditor"
+                disabled={!configToEdit.library.fileManagement.enabled ||
                   !configToEdit.library.fileManagement.allowOwnershipTransfer}
                 bind:checked={configToEdit.library.fileManagement.addAlbumEditor}
               />
               <SettingSelect
                 options={sharedLinkPolicyOptions}
-                disabled={disabled ||
-                  !configToEdit.library.fileManagement.enabled ||
+                key="library.fileManagement.sharedLinkPolicy"
+                disabled={!configToEdit.library.fileManagement.enabled ||
                   !configToEdit.library.fileManagement.allowOwnershipTransfer}
                 name="library-shared-link-policy"
                 label={$t('admin.library_move_shared_links')}
@@ -146,8 +148,8 @@
               <SettingSwitch
                 title={$t('admin.library_move_faces')}
                 subtitle={$t('admin.library_move_faces_description')}
-                disabled={disabled ||
-                  !configToEdit.library.fileManagement.enabled ||
+                key="library.fileManagement.transferFaces"
+                disabled={!configToEdit.library.fileManagement.enabled ||
                   !configToEdit.library.fileManagement.allowOwnershipTransfer}
                 bind:checked={configToEdit.library.fileManagement.transferFaces}
               />
@@ -155,7 +157,7 @@
           </SettingAccordion>
         {/if}
 
-        <SettingButtonsRow bind:configToEdit keys={['library']} {disabled} />
+        <SystemConfigButtonRow bind:configToEdit keys={['library']} />
       </div>
     </form>
   </div>

@@ -60,6 +60,18 @@ describe('config controllers', () => {
     });
   });
 
+  describe('GET /admin/config/fields', () => {
+    it('should require admin authentication', async () => {
+      await request(ctx.getHttpServer()).get('/admin/config/fields');
+
+      expect(ctx.authenticate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metadata: expect.objectContaining({ adminRoute: true, permission: Permission.AdminConfigRead }),
+        }),
+      );
+    });
+  });
+
   describe('PUT /admin/config', () => {
     it('defaults file management policies for clients that omit the new settings', async () => {
       service.updateAdminConfig.mockImplementation((dto) => Promise.resolve(dto));

@@ -231,6 +231,7 @@ export type Album = Selectable<AlbumTable> & {
 export type AuthSession = {
   id: string;
   hasElevatedPermission: boolean;
+  explicit: boolean;
 };
 
 export type Partner = {
@@ -271,7 +272,10 @@ export type Session = {
   isPendingSyncReset: boolean;
 };
 
-export type Exif = Omit<Selectable<AssetExifTable>, 'updatedAt' | 'updateId' | 'lockedProperties'>;
+export type Exif = Omit<
+  Selectable<AssetExifTable>,
+  'updatedAt' | 'updateId' | 'lockedProperties' | 'profileDescription' | 'colorspace' | 'bitsPerSample'
+>;
 
 export type Person = {
   createdAt: Date;
@@ -589,9 +593,7 @@ export const columns = {
   exif: [
     'asset_exif.assetId',
     'asset_exif.autoStackId',
-    'asset_exif.bitsPerSample',
     'asset_exif.city',
-    'asset_exif.colorspace',
     'asset_exif.country',
     'asset_exif.dateTimeOriginal',
     'asset_exif.description',
@@ -611,7 +613,6 @@ export const columns = {
     'asset_exif.model',
     'asset_exif.modifyDate',
     'asset_exif.orientation',
-    'asset_exif.profileDescription',
     'asset_exif.projectionType',
     'asset_exif.rating',
     'asset_exif.state',

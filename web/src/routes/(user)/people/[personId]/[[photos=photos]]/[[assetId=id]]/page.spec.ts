@@ -1,3 +1,5 @@
+import { queryClient } from '#lib/queries/client.ts';
+import { getPersonQuery } from '#lib/queries/person.query.ts';
 import { Route } from '#lib/route.ts';
 import type { MockData } from '#test/common/data.ts';
 import { factory } from '#test/unit/factories.ts';
@@ -5,7 +7,7 @@ import { test } from '#test/unit/fixtures.ts';
 import type { Mock } from '#test/unit/mocks/mock.ts';
 import type { MockRouter } from '#test/unit/mocks/router.ts';
 import { PersonUserRole, type PersonResponseDto } from '@immich/sdk';
-import { expect } from 'vitest';
+import { expect, onTestFinished } from 'vitest';
 import { userEvent } from 'vitest/browser';
 import Page from './+page.svelte';
 import { load } from './+page.ts';
@@ -78,6 +80,31 @@ test('clears the birth date', async ({ data, router, render, settle, api, app })
   });
 });
 
+test('clearing the name saves null', async ({ data, router, render, settle, api, app }) => {
+  const person = factory.person({ name: 'Alice' });
+  await showPerson({ data, router, render, settle }, person);
+
+  app.person.openNameEditor();
+  await app.person.nameInput.fill('');
+  await userEvent.keyboard('{Enter}');
+  await settle();
+
+  expect(api.updatePerson).toHaveBeenCalledWith({ params: { id: person.id }, body: { name: null } });
+});
+
+test('clearing the name in the edit dialog saves null', async ({ data, router, render, settle, api, app }) => {
+  const person = factory.person({ name: 'Alice' });
+  await showPerson({ data, router, render, settle }, person);
+
+  await app.person.menuButton.click();
+  await app.person.menuItem('edit_person').click();
+  await app.person.editNameInput.fill('');
+  await app.dialogButton('submit').click();
+  await settle();
+
+  expect(api.updatePerson).toHaveBeenCalledWith({ params: { id: person.id }, body: { name: null, birthDate: null } });
+});
+
 test('hiding the person goes back', async ({ data, router, render, settle, api, app }) => {
   const person = factory.person({ name: 'Alice' });
   await showPerson({ data, router, render, settle }, person);
@@ -114,6 +141,20 @@ test('favorites the person', async ({ data, router, render, settle, api, app }) 
   await expect.element(app.toast('added_to_favorites')).toBeVisible();
 });
 
+test('offers unfavorite after favoriting', async ({ data, router, render, settle, api, app }) => {
+  const person = factory.person({ name: 'Alice' });
+  await showPerson({ data, router, render, settle }, person);
+  await app.person.menuButton.click();
+  await app.person.menuItem('to_favorite').click();
+  await settle();
+  expect(api.updatePerson).toHaveBeenCalledWith({ params: { id: person.id }, body: { isFavorite: true } });
+  onTestFinished(() => userEvent.keyboard('{Escape}'));
+
+  await app.person.menuButton.click();
+
+  await expect.element(app.person.menuItem('unfavorite')).toBeVisible();
+});
+
 test('unfavorites the person', async ({ data, router, render, settle, api, app }) => {
   const person = factory.person({ name: 'Alice', isFavorite: true });
   await showPerson({ data, router, render, settle }, person);
@@ -138,6 +179,28 @@ test('shows an error when favoriting fails', async ({ data, router, render, sett
   expect(logger.error).toHaveBeenCalledWith(/handleError/);
   await expect.element(app.toast('Server error\n(Immich Server Error)')).toBeVisible();
   await expect.element(app.toast('added_to_favorites')).not.toBeInTheDocument();
+});
+
+test('shows a readable error when favoriting fails without a server message', async ({
+  data,
+  router,
+  render,
+  settle,
+  api,
+  app,
+  logger,
+}) => {
+  const person = factory.person({ name: 'Alice' });
+  api.on({ updatePerson: () => ({ status: 500, body: '' }) });
+  await showPerson({ data, router, render, settle }, person);
+
+  await app.person.menuButton.click();
+  await app.person.menuItem('to_favorite').click();
+  await settle();
+
+  expect(api.updatePerson).toHaveBeenCalledWith({ params: { id: person.id }, body: { isFavorite: true } });
+  expect(logger.error).toHaveBeenCalledWith(/handleError/);
+  await expect.element(app.toast('errors.unable_to_change_favorite')).toBeVisible();
 });
 
 test('merges a selected person into this person', async ({ data, router, render, settle, api, app }) => {
@@ -239,6 +302,7 @@ test('reassigns selected assets to an existing person', async ({ data, router, r
     body: { data: [{ assetId: asset.id, personId: person.id }] },
   });
   expect(api.createPerson).not.toHaveBeenCalled();
+  expect(api.getPersonStatistics.calls).toHaveLength(2);
 });
 
 test('grants a cluster group user access', async ({ data, router, render, settle, api, app }) => {
@@ -257,6 +321,8 @@ test('grants a cluster group user access', async ({ data, router, render, settle
   expect(api.upsertPeopleUsers).toHaveBeenCalledWith({
     body: { personIds: [person.id], sharedWithIds: [bob.id], role: PersonUserRole.Admin },
   });
+  expect(api.getClusterGroupUsers.calls).toHaveLength(1);
+  expect(api.searchUsers).not.toHaveBeenCalled();
   await expect.element(app.person.access.removeButton).toBeVisible();
   await app.person.access.closeButton.click();
 });
@@ -296,4 +362,21 @@ test('shares the person back with the user who shared it', async ({ data, router
   expect(api.removeUsersFromPeople).not.toHaveBeenCalled();
   await expect.element(app.person.access.removeButton).toBeVisible();
   await app.person.access.closeButton.click();
+});
+
+test('keeps a typed name when renamed elsewhere', async ({ data, router, render, settle, api, app }) => {
+  const person = factory.person({ name: 'Ariel' });
+  await showPerson({ data, router, render, settle }, person);
+  app.person.openNameEditor();
+  await app.person.nameInput.fill('Ariel typed');
+  await settle();
+
+  data.updatePerson(person.id, { name: 'Ariel remote' });
+  await queryClient.invalidateQueries({ queryKey: getPersonQuery(person.id).queryKey });
+  await settle();
+
+  await expect.element(app.person.nameInput).toHaveValue('Ariel typed');
+  await userEvent.keyboard('{Enter}');
+  await settle();
+  expect(api.updatePerson).toHaveBeenCalledWith({ params: { id: person.id }, body: { name: 'Ariel typed' } });
 });

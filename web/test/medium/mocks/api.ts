@@ -2,10 +2,11 @@ import type { MockData } from '#test/common/data.ts';
 import { Dispatcher, type Response } from '#test/common/dispatcher.ts';
 import { emptyMapStyle } from '#test/common/helpers.ts';
 import { getHelmetHeaders } from '#test/medium/mocks/helmet.ts';
-import type { BrowserContext, Request, Route, WebSocketRoute } from '@playwright/test';
+import { expect, type BrowserContext, type Request, type Route, type WebSocketRoute } from '@playwright/test';
 
 const apiPattern = /^https?:\/\/[^/]+\/api\//;
 const socketPattern = /\/api\/socket\.io\//;
+const futoBackupsSocketPattern = /\/api\/futo-backups\/socket\.io\//;
 const customCssPattern = /^https?:\/\/[^/]+\/custom\.css$/;
 const mapStylePattern = /^https:\/\/tiles\.immich\.cloud\//;
 const pagePattern = /^https?:\/\/[^/]+\/(?!api\/|_app\/)/;
@@ -21,19 +22,28 @@ const mockWebSocket = async (context: BrowserContext) => {
   socketMockedContexts.add(context);
   await context.routeWebSocket(socketPattern, (socket) => {
     sockets.set(context, socket);
-    socket.send('0{"sid":"mock","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}');
-    socket.onMessage((message) => {
-      if (message === '2') {
-        socket.send('3');
-      } else if (typeof message === 'string' && message.startsWith('40')) {
-        socket.send('40{"sid":"mock"}');
-      }
-    });
+    acceptSocketIo(socket);
+  });
+  await context.routeWebSocket(futoBackupsSocketPattern, acceptSocketIo);
+};
+
+const acceptSocketIo = (socket: WebSocketRoute) => {
+  socket.send('0{"sid":"mock","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}');
+  socket.onMessage((message) => {
+    if (message === '2') {
+      socket.send('3');
+    } else if (typeof message === 'string' && message.startsWith('40')) {
+      socket.send('40{"sid":"mock"}');
+    }
   });
 };
 
-const fulfill = async (route: Route, { status, json, body, contentType, headers }: Response) => {
+const fulfill = async (route: Route, { status, json, body, contentType, headers, networkError }: Response) => {
   try {
+    if (networkError) {
+      await route.abort('failed');
+      return;
+    }
     await route.fulfill(
       body === undefined
         ? { status, json, headers }
@@ -93,6 +103,10 @@ export class MockNetwork extends Dispatcher {
       throw new Error('No websocket connection has been established by the page');
     }
     socket.send(`42${JSON.stringify(payload === undefined ? [event] : [event, payload])}`);
+  }
+
+  async emitResourceEvent({ changed = [], deleted = [] }: { changed?: string[]; deleted?: string[] }) {
+    await expect(() => this.emit('ResourceEventV1', { changed, deleted, correlationId: 'another-device.1' })).toPass();
   }
 
   override recordDownload(url: URL) {
