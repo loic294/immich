@@ -69,6 +69,7 @@ export const newStorageRepositoryMock = (): Mocked<RepositoryInterface<StorageRe
     readdir: vitest.fn(),
     realpath: vitest.fn().mockImplementation((filepath: string) => Promise.resolve(filepath)),
     stat: vitest.fn(),
+    lstat: vitest.fn(),
     createMatcher: vitest.fn().mockImplementation(StorageRepository.prototype.createMatcher),
     walk: vitest.fn().mockImplementation(async function* () {}),
     walkOrdered: vitest.fn().mockImplementation(async function* () {}),

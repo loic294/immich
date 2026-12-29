@@ -76,6 +76,10 @@ export class StorageRepository {
     return fs.stat(filepath);
   }
 
+  lstat(filepath: string) {
+    return fs.lstat(filepath);
+  }
+
   createFile(filepath: string, buffer: Buffer) {
     return fs.writeFile(filepath, buffer, { flag: 'wx' });
   }

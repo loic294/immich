@@ -1,5 +1,6 @@
 import { Kysely } from 'kysely';
 import { defaults } from 'src/dtos/config.dto.js';
+import { LibraryAssetSnapshotDto } from 'src/dtos/library.dto.js';
 import { AlbumUserRole, AssetFileType, LibrarySharedLinkPolicy, SharedLinkType } from 'src/enum.js';
 import { LibraryRepository } from 'src/repositories/library.repository.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
@@ -85,6 +86,17 @@ const setup = async () => {
 };
 
 describe('cross-library move transactions', () => {
+  it('retains the sidecar file identity when explicit sidecar synchronization is requested', async () => {
+    const { sut, options, asset } = await setup();
+    const file = await db
+      .selectFrom('asset_file')
+      .selectAll()
+      .where('assetId', '=', asset.id)
+      .executeTakeFirstOrThrow();
+    expect(await sut.moveAsset({ ...options, preserveSidecars: true })).toHaveProperty('assetId', asset.id);
+    expect(await db.selectFrom('asset_file').selectAll().where('id', '=', file.id).executeTakeFirst()).toEqual(file);
+  });
+
   it('keeps owner-specific data for moves between libraries with the same owner', async () => {
     const { sut, options, asset, sourceOwner, assetFace } = await setup();
     const destinationLibrary = await sut.update(options.destinationLibrary.id, { ownerId: sourceOwner.id });
@@ -97,6 +109,221 @@ describe('cross-library move transactions', () => {
     ).toEqual({ assetId: asset.id, faceIds: [], detectFaces: false });
     expect(await db.selectFrom('album_asset').selectAll().where('assetId', '=', asset.id).execute()).toHaveLength(1);
     expect(await db.selectFrom('asset_face').select('id').where('id', '=', assetFace.id).execute()).toHaveLength(1);
+  });
+
+  describe('guarded sidecar transactions and path references', () => {
+    const setupSidecar = async () => {
+      const fixture = await setup();
+      const { sut, asset, sourceLibrary } = fixture;
+      const root = `/mnt/source/${crypto.randomUUID()}`;
+      await db
+        .updateTable('asset')
+        .set({ originalPath: `${root}/photo.jpg` })
+        .where('id', '=', asset.id)
+        .execute();
+      const file = await db
+        .updateTable('asset_file')
+        .set({ path: `${root}/photo.xmp` })
+        .where('assetId', '=', asset.id)
+        .where('type', '=', AssetFileType.Sidecar)
+        .returningAll()
+        .executeTakeFirstOrThrow();
+      const expected: LibraryAssetSnapshotDto = {
+        id: asset.id,
+        ownerId: asset.ownerId,
+        libraryId: sourceLibrary.id,
+        originalPath: `${root}/photo.jpg`,
+        livePhotoVideoId: null,
+        stackId: null,
+        duplicateId: null,
+        isTrashed: false,
+      };
+      const options = {
+        library: sourceLibrary,
+        sourceLibrary,
+        asset: expected,
+        fileId: file.id,
+        sourcePath: file.path,
+        destinationPath: `${root}/moved.xmp`,
+        verifyFiles: vitest.fn<() => Promise<void>>().mockResolvedValue(),
+      };
+      return { ...fixture, file, expected, root, sidecarOptions: options, sut };
+    };
+
+    it('enumerates foreign, uploaded and trashed references with literal path boundaries and bounded pages', async () => {
+      const { ctx, sut, sourceLibrary, destinationLibrary, destinationOwner, root, expected, file } =
+        await setupSidecar();
+      const queryPath = `${root}/folder%_`;
+      await db
+        .updateTable('asset')
+        .set({ originalPath: `${queryPath}/photo.jpg` })
+        .where('id', '=', expected.id)
+        .execute();
+      await db
+        .updateTable('asset_file')
+        .set({ path: `${queryPath}/photo.xmp` })
+        .where('id', '=', file.id)
+        .execute();
+      const { asset: foreign } = await ctx.newAsset({
+        ownerId: destinationOwner.id,
+        libraryId: destinationLibrary.id,
+        originalPath: queryPath,
+        isExternal: true,
+        deletedAt: new Date(),
+      });
+      const { asset: uploaded } = await ctx.newAsset({
+        ownerId: destinationOwner.id,
+        originalPath: `${queryPath}/uploaded.jpg`,
+        libraryId: null,
+      });
+      const { asset: neighbor } = await ctx.newAsset({
+        ownerId: destinationOwner.id,
+        originalPath: `${queryPath}-neighbor/photo.jpg`,
+      });
+      await ctx.newAssetFile({ assetId: foreign.id, type: AssetFileType.Sidecar, path: `${queryPath}/foreign.xmp` });
+      const assets: LibraryAssetSnapshotDto[] = [];
+      const sidecars: { id: string; assetId: string; path: string; asset: LibraryAssetSnapshotDto }[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await sut.getFileReferences(sourceLibrary.id, {
+          path: queryPath,
+          recursive: true,
+          limit: 1,
+          cursor,
+        });
+        assert(!('error' in page));
+        expect(page.assets.length + page.sidecars.length).toBe(1);
+        assets.push(...page.assets);
+        sidecars.push(...page.sidecars);
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+      expect(assets.map(({ id }) => id).sort()).toEqual([expected.id, foreign.id, uploaded.id].sort());
+      expect(assets).not.toContainEqual(expect.objectContaining({ id: neighbor.id }));
+      expect(assets).toContainEqual(
+        expect.objectContaining({ id: foreign.id, isTrashed: true, ownerId: destinationOwner.id }),
+      );
+      expect(sidecars).toHaveLength(2);
+      expect(sidecars).toContainEqual(
+        expect.objectContaining({ assetId: foreign.id, asset: expect.objectContaining({ isTrashed: true }) }),
+      );
+      const exact = await sut.getFileReferences(sourceLibrary.id, { path: queryPath, recursive: false });
+      assert(!('error' in exact));
+      expect(exact.assets.map(({ id }) => id)).toEqual([foreign.id]);
+      expect(exact.sidecars).toEqual([]);
+    });
+
+    it('rejects malformed, query-mismatched and stale cursors instead of silently skipping changes', async () => {
+      const { sut, sourceLibrary, root, expected } = await setupSidecar();
+      const query = { path: root, recursive: true, limit: 1 };
+      const page = await sut.getFileReferences(sourceLibrary.id, query);
+      assert(!('error' in page) && page.nextCursor !== null);
+      expect(await sut.getFileReferences(sourceLibrary.id, { ...query, cursor: 'not-a-cursor' })).toHaveProperty(
+        'error',
+      );
+      expect(
+        await sut.getFileReferences(sourceLibrary.id, { ...query, path: `${root}/other`, cursor: page.nextCursor }),
+      ).toHaveProperty('error');
+      await db.updateTable('asset').set({ isFavorite: true }).where('id', '=', expected.id).execute();
+      expect(await sut.getFileReferences(sourceLibrary.id, { ...query, cursor: page.nextCursor })).toHaveProperty(
+        'error',
+      );
+    });
+
+    it('moves and retries only the retained file identity without changing originals', async () => {
+      const { sut, sidecarOptions, file, expected } = await setupSidecar();
+      expect(await sut.syncSidecar(sidecarOptions)).toHaveProperty('userIds');
+      expect(await sut.syncSidecar(sidecarOptions)).toHaveProperty('userIds');
+      expect(await db.selectFrom('asset_file').selectAll().where('id', '=', file.id).executeTakeFirst()).toMatchObject({
+        assetId: expected.id,
+        path: sidecarOptions.destinationPath,
+      });
+      expect(
+        await db.selectFrom('asset').select('originalPath').where('id', '=', expected.id).executeTakeFirst(),
+      ).toEqual({ originalPath: expected.originalPath });
+      expect(await sut.syncSidecar({ ...sidecarOptions, fileId: crypto.randomUUID() })).toHaveProperty('error');
+    });
+
+    it('does not interfere with an unrelated edited sidecar on the same asset', async () => {
+      const { ctx, sut, sidecarOptions, expected, root } = await setupSidecar();
+      await ctx.newAssetFile({
+        assetId: expected.id,
+        type: AssetFileType.Sidecar,
+        path: `${root}/edited.xmp`,
+        isEdited: true,
+      });
+      expect(await sut.syncSidecar(sidecarOptions)).toHaveProperty('userIds');
+      expect(
+        await db
+          .selectFrom('asset_file')
+          .select('path')
+          .where('assetId', '=', expected.id)
+          .where('isEdited', '=', true)
+          .executeTakeFirst(),
+      ).toEqual({ path: `${root}/edited.xmp` });
+    });
+
+    it.each<Partial<LibraryAssetSnapshotDto>>([
+      { ownerId: crypto.randomUUID() },
+      { libraryId: crypto.randomUUID() },
+      { originalPath: '/mnt/source/replaced.jpg' },
+      { livePhotoVideoId: crypto.randomUUID() },
+      { stackId: crypto.randomUUID() },
+      { duplicateId: crypto.randomUUID() },
+      { isTrashed: true },
+    ])('rejects stale snapshot fields: %j', async (changed) => {
+      const { sut, sidecarOptions } = await setupSidecar();
+      expect(
+        await sut.syncSidecar({ ...sidecarOptions, asset: { ...sidecarOptions.asset, ...changed } }),
+      ).toHaveProperty('error');
+      expect(sidecarOptions.verifyFiles).not.toHaveBeenCalled();
+    });
+
+    it('rejects foreign original and sidecar references even when they are trashed or outside the route library', async () => {
+      const { ctx, sut, sidecarOptions, destinationOwner, destinationLibrary } = await setupSidecar();
+      const { asset: foreign } = await ctx.newAsset({
+        ownerId: destinationOwner.id,
+        libraryId: destinationLibrary.id,
+        originalPath: sidecarOptions.destinationPath,
+        isExternal: true,
+        deletedAt: new Date(),
+      });
+      expect(await sut.syncSidecar(sidecarOptions)).toHaveProperty('error');
+      await db
+        .updateTable('asset')
+        .set({ originalPath: '/mnt/destination/unrelated.jpg' })
+        .where('id', '=', foreign.id)
+        .execute();
+      await ctx.newAssetFile({ assetId: foreign.id, type: AssetFileType.Sidecar, path: sidecarOptions.sourcePath });
+      expect(await sut.syncSidecar(sidecarOptions)).toHaveProperty('error');
+      expect(sidecarOptions.verifyFiles).not.toHaveBeenCalled();
+    });
+
+    it('rolls back on filesystem validation failure and rejects changed library settings', async () => {
+      const { sut, sidecarOptions, file } = await setupSidecar();
+      sidecarOptions.verifyFiles.mockRejectedValue(new Error('File still exists'));
+      await expect(sut.syncSidecar(sidecarOptions)).rejects.toThrow('File still exists');
+      expect(await db.selectFrom('asset_file').select('path').where('id', '=', file.id).executeTakeFirst()).toEqual({
+        path: file.path,
+      });
+      await sut.update(sidecarOptions.library.id, { importPaths: ['/mnt/replaced'] });
+      expect(await sut.syncSidecar(sidecarOptions)).toHaveProperty('error');
+    });
+
+    it('removes only the expected association and permits absent retries only while the asset still matches', async () => {
+      const { sut, sidecarOptions, expected } = await setupSidecar();
+      const options = { ...sidecarOptions, destinationPath: undefined };
+      expect(await sut.syncSidecar(options)).toHaveProperty('userIds');
+      expect(await sut.syncSidecar(options)).toHaveProperty('userIds');
+      expect(await db.selectFrom('asset').select('id').where('id', '=', expected.id).executeTakeFirst()).toEqual({
+        id: expected.id,
+      });
+      await db
+        .updateTable('asset')
+        .set({ originalPath: '/mnt/source/replaced.jpg' })
+        .where('id', '=', expected.id)
+        .execute();
+      expect(await sut.syncSidecar(options)).toHaveProperty('error');
+    });
   });
 
   it('rejects stacked ownership transfers without modifying the stack', async () => {

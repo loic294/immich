@@ -10,7 +10,11 @@ import {
   CreateLibraryDto,
   LibraryFileMoveDto,
   LibraryFilePathDto,
+  LibraryFileReferencesDto,
+  LibraryFileReferencesResponseDto,
   LibraryResponseDto,
+  LibrarySidecarMoveDto,
+  LibrarySidecarRemoveDto,
   LibraryStatsResponseDto,
   UpdateLibraryDto,
   ValidateLibraryDto,
@@ -323,6 +327,7 @@ export class LibraryService extends BaseService {
   private normalizeLibraryFilePath(
     library: { importPaths: string[]; exclusionPatterns: string[] },
     filePath: string,
+    includeExcluded = false,
   ): string {
     const normalizedPath = path.normalize(filePath);
     if (!path.isAbsolute(normalizedPath)) {
@@ -332,6 +337,7 @@ export class LibraryService extends BaseService {
       throw new BadRequestException('File path must be inside one of the library import paths');
     }
     if (
+      !includeExcluded &&
       !this.storageRepository
         .createMatcher({
           pathsToCrawl: library.importPaths,
@@ -343,6 +349,91 @@ export class LibraryService extends BaseService {
       throw new BadRequestException('File path is excluded by the library settings');
     }
     return normalizedPath;
+  }
+
+  async getFileReferences(id: string, dto: LibraryFileReferencesDto): Promise<LibraryFileReferencesResponseDto> {
+    await this.getFileManagement();
+    const library = await this.findOrFail(id);
+    const filePath = this.normalizeLibraryFilePath(library, dto.path, true);
+    const result = await this.libraryRepository.getFileReferences(id, { ...dto, path: filePath });
+    if ('error' in result) {
+      throw new ConflictException(result.error);
+    }
+    return result;
+  }
+
+  private async requireAbsentSidecar(filePath: string): Promise<void> {
+    try {
+      await this.storageRepository.lstat(filePath);
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return;
+      }
+      throw error;
+    }
+    throw new BadRequestException('Sidecar source path still exists');
+  }
+
+  async syncSidecarMove(id: string, dto: LibrarySidecarMoveDto): Promise<void> {
+    const fileManagement = await this.getFileManagement();
+    const library = await this.findOrFail(id);
+    const sourceLibrary =
+      dto.sourceLibraryId && dto.sourceLibraryId !== id ? await this.findOrFail(dto.sourceLibraryId) : library;
+    if (sourceLibrary.ownerId !== library.ownerId && !fileManagement.allowOwnershipTransfer) {
+      throw new BadRequestException('Cross-owner moves are disabled in the API file management settings');
+    }
+    const sourcePath = this.normalizeLibraryFilePath(sourceLibrary, dto.sourcePath);
+    const destinationPath = this.normalizeLibraryFilePath(library, dto.destinationPath);
+    this.normalizeLibraryFilePath(library, dto.asset.originalPath);
+    if (sourcePath === destinationPath) {
+      throw new BadRequestException('Sidecar source and destination must differ');
+    }
+    const result = await this.libraryRepository.syncSidecar({
+      library,
+      sourceLibrary,
+      asset: dto.asset,
+      fileId: dto.fileId,
+      sourcePath,
+      destinationPath,
+      verifyFiles: async () => {
+        await this.requireAbsentSidecar(sourcePath);
+        let stat: Stats;
+        try {
+          stat = await this.storageRepository.lstat(destinationPath);
+        } catch (error) {
+          if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+            throw new BadRequestException('Sidecar destination does not exist');
+          }
+          throw error;
+        }
+        if (!stat.isFile()) {
+          throw new BadRequestException('Sidecar destination must be a regular file');
+        }
+      },
+    });
+    if ('error' in result) {
+      throw new ConflictException(result.error);
+    }
+    this.resourceRepository.send({ userIds: result.userIds, changed: [Resource.asset({ id: dto.asset.id })] });
+  }
+
+  async syncSidecarRemove(id: string, dto: LibrarySidecarRemoveDto): Promise<void> {
+    await this.getFileManagement();
+    const library = await this.findOrFail(id);
+    const sourcePath = this.normalizeLibraryFilePath(library, dto.path);
+    this.normalizeLibraryFilePath(library, dto.asset.originalPath);
+    const result = await this.libraryRepository.syncSidecar({
+      library,
+      sourceLibrary: library,
+      asset: dto.asset,
+      fileId: dto.fileId,
+      sourcePath,
+      verifyFiles: () => this.requireAbsentSidecar(sourcePath),
+    });
+    if ('error' in result) {
+      throw new ConflictException(result.error);
+    }
+    this.resourceRepository.send({ userIds: result.userIds, changed: [Resource.asset({ id: dto.asset.id })] });
   }
 
   async syncFileAdd(id: string, dto: LibraryFilePathDto): Promise<void> {
@@ -458,20 +549,28 @@ export class LibraryService extends BaseService {
           checksum: this.cryptoRepository.hashSha1(`path:${destinationPath}`),
           fileModifiedAt: destinationStat.mtime,
           fileManagement,
+          preserveSidecars: dto.preserveSidecars,
         });
         if ('error' in result) {
           throw new ConflictException(result.error);
         }
         await this.jobRepository.queueAll([
           { name: JobName.AssetFileMigration, data: { id: result.assetId } },
-          { name: JobName.SidecarCheck, data: { id: result.assetId } },
+          ...(dto.preserveSidecars ? [] : [{ name: JobName.SidecarCheck, data: { id: result.assetId } } as const]),
           { name: JobName.AssetDetectDuplicates, data: { id: result.assetId } },
           ...result.faceIds.map((id) => ({ name: JobName.FacialRecognition, data: { id } }) as const),
           ...(result.detectFaces ? [{ name: JobName.AssetDetectFaces, data: { id: result.assetId } } as const] : []),
         ]);
         return;
       }
-      return this.syncMovedDestination(library, sourcePath, destinationPath, destinationStat, dto.assetId);
+      return this.syncMovedDestination(
+        library,
+        sourcePath,
+        destinationPath,
+        destinationStat,
+        dto.assetId,
+        dto.preserveSidecars,
+      );
     }
 
     throw new BadRequestException('Moved source file still exists');
@@ -491,6 +590,7 @@ export class LibraryService extends BaseService {
     destinationPath: string,
     destinationStat: Stats,
     expectedAssetId?: string,
+    preserveSidecars = false,
   ): Promise<void> {
     const sourceAsset = await this.assetRepository.getByLibraryIdAndOriginalPath(library.id, sourcePath);
     const destinationAsset = await this.assetRepository.getByLibraryIdAndOriginalPath(library.id, destinationPath);
@@ -503,13 +603,17 @@ export class LibraryService extends BaseService {
         throw new ConflictException('Destination already has an asset; no assets were removed');
       }
       await this.assetRepository.update({ id: destinationAsset.id, isOffline: false, deletedAt: null });
-      await this.queuePostSyncJobs([destinationAsset.id]);
+      if (!preserveSidecars) {
+        await this.queuePostSyncJobs([destinationAsset.id]);
+      }
       return;
     }
 
     if (destinationAsset) {
       await this.assetRepository.update({ id: destinationAsset.id, isOffline: false, deletedAt: null });
-      await this.queuePostSyncJobs([destinationAsset.id]);
+      if (!preserveSidecars) {
+        await this.queuePostSyncJobs([destinationAsset.id]);
+      }
       return;
     }
 
@@ -527,7 +631,9 @@ export class LibraryService extends BaseService {
       isOffline: false,
       deletedAt: null,
     });
-    await this.queuePostSyncJobs([sourceAsset.id]);
+    if (!preserveSidecars) {
+      await this.queuePostSyncJobs([sourceAsset.id]);
+    }
   }
 
   @OnJob({ name: JobName.LibraryDeleteCheck, queue: QueueName.Library })

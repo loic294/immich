@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Stats } from 'node:fs';
 import { vitest } from 'vitest';
 import { SystemConfig, defaults } from 'src/dtos/config.dto.js';
@@ -908,6 +908,163 @@ describe(LibraryService.name, () => {
       });
     });
 
+    describe('guarded sidecar synchronization and references', () => {
+      const library = factory.library({ importPaths: ['/mnt/library'], exclusionPatterns: ['**/excluded/**'] });
+      const asset = {
+        id: newUuid(),
+        ownerId: library.ownerId,
+        libraryId: library.id,
+        originalPath: '/mnt/library/photo.jpg',
+        livePhotoVideoId: null,
+        stackId: null,
+        duplicateId: null,
+        isTrashed: false,
+      };
+      const move = {
+        fileId: newUuid(),
+        asset,
+        sourcePath: '/mnt/library/old.xmp',
+        destinationPath: '/mnt/library/new.xmp',
+      };
+      const remove = { fileId: move.fileId, asset, path: move.sourcePath };
+
+      beforeEach(() => {
+        mocks.library.get.mockResolvedValue(library);
+        mocks.library.syncSidecar.mockImplementation(async ({ verifyFiles }) => {
+          await verifyFiles();
+          return { userIds: [library.ownerId] };
+        });
+        mocks.storage.lstat.mockImplementation((filePath): Promise<Stats> =>
+          filePath === move.sourcePath
+            ? Promise.reject({ code: 'ENOENT' })
+            : Promise.resolve({ isFile: () => true } as Stats),
+        );
+      });
+
+      it.each(['references', 'move', 'remove'] as const)('gates %s on enabled file management', async (action) => {
+        mocks.systemMetadata.get.mockResolvedValue({ library: { fileManagement: { enabled: false } } });
+        const operations = {
+          references: () => sut.getFileReferences(library.id, { path: '/mnt/library', recursive: true }),
+          move: () => sut.syncSidecarMove(library.id, move),
+          remove: () => sut.syncSidecarRemove(library.id, remove),
+        };
+        await expect(operations[action]()).rejects.toThrow('API file management is disabled');
+        expect(mocks.library.syncSidecar).not.toHaveBeenCalled();
+        expect(mocks.library.getFileReferences).not.toHaveBeenCalled();
+      });
+
+      it('includes excluded paths in recovery reference queries and forwards pagination without owner filters', async () => {
+        const response = {
+          assets: [{ ...asset, ownerId: newUuid(), libraryId: null, isTrashed: true }],
+          sidecars: [],
+          nextCursor: 'opaque',
+        };
+        mocks.library.getFileReferences.mockResolvedValue(response);
+        const dto = { path: '/mnt/library/excluded', recursive: true, limit: 1, cursor: 'previous' };
+        await expect(sut.getFileReferences(library.id, dto)).resolves.toEqual(response);
+        expect(mocks.library.getFileReferences).toHaveBeenCalledWith(library.id, dto);
+      });
+
+      it.each(['/mnt/library-other/file.xmp', '/mnt/library/../../outside', 'relative'])(
+        'rejects reference queries outside import roots: %s',
+        async (path) => {
+          await expect(sut.getFileReferences(library.id, { path, recursive: true })).rejects.toThrow();
+          expect(mocks.library.getFileReferences).not.toHaveBeenCalled();
+        },
+      );
+
+      it('reports stale reference cursors as conflicts', async () => {
+        mocks.library.getFileReferences.mockResolvedValue({ error: 'Reference cursor is stale' });
+        await expect(sut.getFileReferences(library.id, { path: '/mnt/library', recursive: true })).rejects.toThrow(
+          ConflictException,
+        );
+      });
+
+      it('updates only the association and notifies viewers after the transaction succeeds', async () => {
+        await sut.syncSidecarMove(library.id, move);
+        expect(mocks.library.syncSidecar).toHaveBeenCalledWith(
+          expect.objectContaining({
+            fileId: move.fileId,
+            asset,
+            sourcePath: move.sourcePath,
+            destinationPath: move.destinationPath,
+          }),
+        );
+        expect(mocks.resource.send).toHaveBeenCalledWith({
+          userIds: [library.ownerId],
+          changed: [`/assets/${asset.id}`],
+        });
+        expect(mocks.storage.rename).not.toHaveBeenCalled();
+        expect(mocks.storage.unlink).not.toHaveBeenCalled();
+        expect(mocks.asset.remove).not.toHaveBeenCalled();
+      });
+
+      it('allows cross-library source paths only through an explicitly scoped source library', async () => {
+        const source = factory.library({ ownerId: library.ownerId, importPaths: ['/mnt/old'] });
+        mocks.library.get.mockImplementation((id) => Promise.resolve(id === source.id ? source : library));
+        mocks.storage.lstat.mockImplementation((filePath): Promise<Stats> =>
+          filePath === '/mnt/old/photo.xmp'
+            ? Promise.reject({ code: 'ENOENT' })
+            : Promise.resolve({ isFile: () => true } as Stats),
+        );
+        await sut.syncSidecarMove(library.id, {
+          ...move,
+          sourcePath: '/mnt/old/photo.xmp',
+          sourceLibraryId: source.id,
+        });
+        expect(mocks.library.syncSidecar).toHaveBeenCalledWith(
+          expect.objectContaining({ sourceLibrary: source, library }),
+        );
+        await expect(sut.syncSidecarMove(library.id, { ...move, sourcePath: '/mnt/old/photo.xmp' })).rejects.toThrow(
+          'inside one of the library import paths',
+        );
+      });
+
+      it('requires ownership-transfer opt-in for sidecars from another owner library', async () => {
+        const source = factory.library({ importPaths: ['/mnt/old'] });
+        mocks.library.get.mockImplementation((id) => Promise.resolve(id === source.id ? source : library));
+        await expect(
+          sut.syncSidecarMove(library.id, { ...move, sourcePath: '/mnt/old/photo.xmp', sourceLibraryId: source.id }),
+        ).rejects.toThrow('Cross-owner moves are disabled');
+        expect(mocks.library.syncSidecar).not.toHaveBeenCalled();
+      });
+
+      it('rejects source paths that still exist, including dangling symlinks', async () => {
+        mocks.storage.lstat.mockResolvedValue({ isFile: () => false } as Stats);
+        await expect(sut.syncSidecarMove(library.id, move)).rejects.toThrow('source path still exists');
+        await expect(sut.syncSidecarRemove(library.id, remove)).rejects.toThrow('source path still exists');
+        expect(mocks.resource.send).not.toHaveBeenCalled();
+      });
+
+      it('rejects absent and non-regular destinations', async () => {
+        mocks.storage.lstat.mockRejectedValue({ code: 'ENOENT' });
+        await expect(sut.syncSidecarMove(library.id, move)).rejects.toThrow('destination does not exist');
+        mocks.storage.lstat.mockImplementation((filePath): Promise<Stats> =>
+          filePath === move.sourcePath
+            ? Promise.reject({ code: 'ENOENT' })
+            : Promise.resolve({ isFile: () => false } as Stats),
+        );
+        await expect(sut.syncSidecarMove(library.id, move)).rejects.toThrow('regular file');
+      });
+
+      it('propagates filesystem errors rather than treating unreadable files as absent', async () => {
+        const error = Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+        mocks.storage.lstat.mockRejectedValue(error);
+        await expect(sut.syncSidecarRemove(library.id, remove)).rejects.toBe(error);
+      });
+
+      it('removes only the association after quarantine and propagates stale identity conflicts', async () => {
+        await sut.syncSidecarRemove(library.id, remove);
+        expect(mocks.library.syncSidecar).toHaveBeenCalledWith(
+          expect.objectContaining({ fileId: remove.fileId, asset, sourcePath: remove.path }),
+        );
+        expect(mocks.storage.unlink).not.toHaveBeenCalled();
+        expect(mocks.asset.remove).not.toHaveBeenCalled();
+        mocks.library.syncSidecar.mockResolvedValue({ error: 'Asset identity changed' });
+        await expect(sut.syncSidecarRemove(library.id, remove)).rejects.toThrow(ConflictException);
+      });
+    });
+
     const setupCrossLibraryMove = (allowOwnershipTransfer: boolean) => {
       const source = factory.library({ importPaths: ['/mnt/source'] });
       const destination = factory.library({ importPaths: ['/mnt/destination'] });
@@ -972,6 +1129,24 @@ describe(LibraryService.name, () => {
         { name: JobName.SidecarCheck, data: { id: assetId } },
         { name: JobName.AssetDetectDuplicates, data: { id: assetId } },
         { name: JobName.AssetDetectFaces, data: { id: assetId } },
+      ]);
+    });
+
+    it('can preserve sidecar identities and defer background discovery during original transfers', async () => {
+      const { source, destination } = setupCrossLibraryMove(true);
+      const assetId = newUuid();
+      mocks.library.moveAsset.mockResolvedValue({ assetId, faceIds: [], detectFaces: false });
+      await sut.syncFileMove(source.id, {
+        sourcePath,
+        destinationPath,
+        destinationLibraryId: destination.id,
+        assetId,
+        preserveSidecars: true,
+      });
+      expect(mocks.library.moveAsset).toHaveBeenCalledWith(expect.objectContaining({ preserveSidecars: true }));
+      expect(mocks.job.queueAll).toHaveBeenCalledWith([
+        { name: JobName.AssetFileMigration, data: { id: assetId } },
+        { name: JobName.AssetDetectDuplicates, data: { id: assetId } },
       ]);
     });
 
@@ -1078,7 +1253,7 @@ describe(LibraryService.name, () => {
       expect(mocks.asset.remove).not.toHaveBeenCalled();
     });
 
-    it('should update the original path after a move notification', async () => {
+    it.each([false, true])('should update the original path with preserveSidecars=%s', async (preserveSidecars) => {
       const library = factory.library({ importPaths: ['/mnt/library'] });
       const sourceAsset = AssetFactory.create({ id: 'asset-id', originalPath: '/mnt/library/source/photo.jpg' });
       mocks.library.get.mockResolvedValue(library);
@@ -1095,6 +1270,7 @@ describe(LibraryService.name, () => {
       await sut.syncFileMove(library.id, {
         sourcePath: '/mnt/library/source/photo.jpg',
         destinationPath: '/mnt/library/destination/photo.jpg',
+        preserveSidecars,
       });
 
       expect(mocks.asset.update).toHaveBeenCalledWith(
@@ -1104,6 +1280,7 @@ describe(LibraryService.name, () => {
           originalFileName: 'photo.jpg',
         }),
       );
+      expect(mocks.job.queueAll).toHaveBeenCalledTimes(preserveSidecars ? 0 : 1);
     });
 
     it('should preserve both assets when a same-library move conflicts', async () => {

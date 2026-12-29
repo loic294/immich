@@ -27,8 +27,67 @@ const LibraryFileMoveSchema = z
     destinationPath: z.string().min(1).describe('Absolute destination file path within the library import paths'),
     destinationLibraryId: z.uuidv4().optional().describe('Destination library ID; defaults to the source library'),
     assetId: z.uuidv4().optional().describe('Expected asset ID; supply for safe cross-library move retries'),
+    preserveSidecars: z
+      .boolean()
+      .optional()
+      .describe('Retain sidecar identities and defer sidecar discovery for explicit sidecar synchronization'),
   })
   .meta({ id: 'LibraryFileMoveDto' });
+
+const LibraryAssetSnapshotSchema = z
+  .object({
+    id: z.uuid(),
+    ownerId: z.uuid(),
+    libraryId: z.uuid().nullable(),
+    originalPath: z.string().min(1),
+    livePhotoVideoId: z.uuid().nullable(),
+    stackId: z.uuid().nullable(),
+    duplicateId: z.uuid().nullable(),
+    isTrashed: z.boolean(),
+  })
+  .meta({ id: 'LibraryAssetSnapshotDto' });
+
+const LibrarySidecarSnapshotSchema = z
+  .object({
+    id: z.uuid(),
+    assetId: z.uuid(),
+    path: z.string(),
+    asset: LibraryAssetSnapshotSchema,
+  })
+  .meta({ id: 'LibrarySidecarSnapshotDto' });
+
+export class LibraryAssetSnapshotDto extends createZodDto(LibraryAssetSnapshotSchema) {}
+
+export class LibraryFileReferencesDto extends createZodDto({
+  path: z.string().min(1).describe('Absolute path within the route library import paths'),
+  recursive: z.boolean().describe('Include descendants at exact directory boundaries'),
+  cursor: z.string().min(1).max(8192).optional().describe('Opaque cursor from the preceding page'),
+  limit: z.int().min(1).max(1000).optional().describe('Maximum references per page; defaults to 250'),
+}) {}
+
+export class LibraryFileReferencesResponseDto extends createZodDto({
+  assets: z.array(LibraryAssetSnapshotSchema),
+  sidecars: z.array(LibrarySidecarSnapshotSchema),
+  nextCursor: z.string().nullable(),
+}) {}
+
+export class LibrarySidecarMoveDto extends createZodDto({
+  fileId: z.uuid().describe('Retained sidecar association ID'),
+  asset: LibraryAssetSnapshotSchema.describe('Expected current asset identity and associations'),
+  sourcePath: z.string().min(1),
+  destinationPath: z.string().min(1),
+  sourceLibraryId: z
+    .uuid()
+    .optional()
+    .describe('Previous library for validating the source path after an original move'),
+}) {}
+
+export class LibrarySidecarRemoveDto extends createZodDto({
+  fileId: z.uuid().describe('Expected sidecar association ID'),
+  asset: LibraryAssetSnapshotSchema.describe('Expected current asset identity and associations'),
+  path: z.string().min(1).describe('Original sidecar path, which must already be absent from the filesystem'),
+}) {}
+
 export interface CrawlOptionsDto {
   pathsToCrawl: string[];
   includeHidden?: boolean;

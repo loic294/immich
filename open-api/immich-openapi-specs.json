@@ -8319,6 +8319,74 @@
         "x-immich-state": "Alpha"
       }
     },
+    "/libraries/{id}/files/references": {
+      "post": {
+        "description": "List original and sidecar references across all owners and libraries, including trash. The requested path must be inside the route library import paths. File management must be enabled. Restart enumeration on a 409 cursor conflict; pages are invalidated by concurrent database writes.",
+        "operationId": "getFileReferences",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibraryFileReferencesDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryFileReferencesResponseDto"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          },
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Enumerate external library path references",
+        "tags": [
+          "Libraries"
+        ],
+        "x-immich-admin-only": true,
+        "x-immich-history": [
+          {
+            "state": "Added",
+            "version": "v4.0.0"
+          },
+          {
+            "state": "Alpha",
+            "version": "v4.0.0"
+          }
+        ],
+        "x-immich-permission": "library.update",
+        "x-immich-state": "Alpha"
+      }
+    },
     "/libraries/{id}/files/remove": {
       "post": {
         "description": "Synchronize an external library asset after it has been removed from the filesystem.",
@@ -8362,6 +8430,128 @@
           }
         ],
         "summary": "Synchronize a removed external library file",
+        "tags": [
+          "Libraries"
+        ],
+        "x-immich-admin-only": true,
+        "x-immich-history": [
+          {
+            "state": "Added",
+            "version": "v4.0.0"
+          },
+          {
+            "state": "Alpha",
+            "version": "v4.0.0"
+          }
+        ],
+        "x-immich-permission": "library.update",
+        "x-immich-state": "Alpha"
+      }
+    },
+    "/libraries/{id}/files/sidecars/move": {
+      "post": {
+        "description": "Update only the retained sidecar association after moving its file. Requires a matching current asset snapshot, absent source and regular destination. Use the destination library route and sourceLibraryId after an original transfer. Never moves or deletes filesystem content.",
+        "operationId": "syncSidecarMove",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibrarySidecarMoveDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          },
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Synchronize a moved sidecar association",
+        "tags": [
+          "Libraries"
+        ],
+        "x-immich-admin-only": true,
+        "x-immich-history": [
+          {
+            "state": "Added",
+            "version": "v4.0.0"
+          },
+          {
+            "state": "Alpha",
+            "version": "v4.0.0"
+          }
+        ],
+        "x-immich-permission": "library.update",
+        "x-immich-state": "Alpha"
+      }
+    },
+    "/libraries/{id}/files/sidecars/remove": {
+      "post": {
+        "description": "Remove only the expected sidecar association after its file has been quarantined. Requires a matching current asset snapshot and absent original sidecar path. Never removes the asset, original file or any filesystem content.",
+        "operationId": "syncSidecarRemove",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibrarySidecarRemoveDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          },
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Remove a quarantined sidecar association",
         "tags": [
           "Libraries"
         ],
@@ -25269,6 +25459,70 @@
         ],
         "type": "string"
       },
+      "LibraryAssetSnapshotDto": {
+        "properties": {
+          "duplicateId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "isTrashed": {
+            "type": "boolean"
+          },
+          "libraryId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "livePhotoVideoId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "originalPath": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "ownerId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "stackId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "duplicateId",
+          "id",
+          "isTrashed",
+          "libraryId",
+          "livePhotoVideoId",
+          "originalPath",
+          "ownerId",
+          "stackId"
+        ],
+        "type": "object"
+      },
       "LibraryFileMoveDto": {
         "properties": {
           "assetId": {
@@ -25287,6 +25541,10 @@
             "description": "Absolute destination file path within the library import paths",
             "minLength": 1,
             "type": "string"
+          },
+          "preserveSidecars": {
+            "description": "Retain sidecar identities and defer sidecar discovery for explicit sidecar synchronization",
+            "type": "boolean"
           },
           "sourcePath": {
             "description": "Absolute source file path within the library import paths",
@@ -25310,6 +25568,64 @@
         },
         "required": [
           "path"
+        ],
+        "type": "object"
+      },
+      "LibraryFileReferencesDto": {
+        "properties": {
+          "cursor": {
+            "description": "Opaque cursor from the preceding page",
+            "maxLength": 8192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum references per page; defaults to 250",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Absolute path within the route library import paths",
+            "minLength": 1,
+            "type": "string"
+          },
+          "recursive": {
+            "description": "Include descendants at exact directory boundaries",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "recursive"
+        ],
+        "type": "object"
+      },
+      "LibraryFileReferencesResponseDto": {
+        "properties": {
+          "assets": {
+            "items": {
+              "$ref": "#/components/schemas/LibraryAssetSnapshotDto"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sidecars": {
+            "items": {
+              "$ref": "#/components/schemas/LibrarySidecarSnapshotDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "assets",
+          "nextCursor",
+          "sidecars"
         ],
         "type": "object"
       },
@@ -25407,6 +25723,93 @@
           "detach"
         ],
         "type": "string"
+      },
+      "LibrarySidecarMoveDto": {
+        "properties": {
+          "asset": {
+            "$ref": "#/components/schemas/LibraryAssetSnapshotDto",
+            "description": "Expected current asset identity and associations"
+          },
+          "destinationPath": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "fileId": {
+            "description": "Retained sidecar association ID",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "sourceLibraryId": {
+            "description": "Previous library for validating the source path after an original move",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "sourcePath": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "asset",
+          "destinationPath",
+          "fileId",
+          "sourcePath"
+        ],
+        "type": "object"
+      },
+      "LibrarySidecarRemoveDto": {
+        "properties": {
+          "asset": {
+            "$ref": "#/components/schemas/LibraryAssetSnapshotDto",
+            "description": "Expected current asset identity and associations"
+          },
+          "fileId": {
+            "description": "Expected sidecar association ID",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "path": {
+            "description": "Original sidecar path, which must already be absent from the filesystem",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "asset",
+          "fileId",
+          "path"
+        ],
+        "type": "object"
+      },
+      "LibrarySidecarSnapshotDto": {
+        "properties": {
+          "asset": {
+            "$ref": "#/components/schemas/LibraryAssetSnapshotDto"
+          },
+          "assetId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "asset",
+          "assetId",
+          "id",
+          "path"
+        ],
+        "type": "object"
       },
       "LibraryStatsResponseDto": {
         "properties": {

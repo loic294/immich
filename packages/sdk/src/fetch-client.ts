@@ -2023,8 +2023,59 @@ export type LibraryFileMoveDto = {
     destinationLibraryId?: string;
     /** Absolute destination file path within the library import paths */
     destinationPath: string;
+    /** Retain sidecar identities and defer sidecar discovery for explicit sidecar synchronization */
+    preserveSidecars?: boolean;
     /** Absolute source file path within the library import paths */
     sourcePath: string;
+};
+export type LibraryFileReferencesDto = {
+    /** Opaque cursor from the preceding page */
+    cursor?: string;
+    /** Maximum references per page; defaults to 250 */
+    limit?: number;
+    /** Absolute path within the route library import paths */
+    path: string;
+    /** Include descendants at exact directory boundaries */
+    recursive: boolean;
+};
+export type LibraryAssetSnapshotDto = {
+    duplicateId: string | null;
+    id: string;
+    isTrashed: boolean;
+    libraryId: string | null;
+    livePhotoVideoId: string | null;
+    originalPath: string;
+    ownerId: string;
+    stackId: string | null;
+};
+export type LibrarySidecarSnapshotDto = {
+    asset: LibraryAssetSnapshotDto;
+    assetId: string;
+    id: string;
+    path: string;
+};
+export type LibraryFileReferencesResponseDto = {
+    assets: LibraryAssetSnapshotDto[];
+    nextCursor: string | null;
+    sidecars: LibrarySidecarSnapshotDto[];
+};
+export type LibrarySidecarMoveDto = {
+    /** Expected current asset identity and associations */
+    asset: LibraryAssetSnapshotDto;
+    destinationPath: string;
+    /** Retained sidecar association ID */
+    fileId: string;
+    /** Previous library for validating the source path after an original move */
+    sourceLibraryId?: string;
+    sourcePath: string;
+};
+export type LibrarySidecarRemoveDto = {
+    /** Expected current asset identity and associations */
+    asset: LibraryAssetSnapshotDto;
+    /** Expected sidecar association ID */
+    fileId: string;
+    /** Original sidecar path, which must already be absent from the filesystem */
+    path: string;
 };
 export type LibraryScanDto = {
     /** Folder to scan within the library import paths */
@@ -6087,6 +6138,22 @@ export function syncFileMove({ id, libraryFileMoveDto }: {
     })));
 }
 /**
+ * Enumerate external library path references
+ */
+export function getFileReferences({ id, libraryFileReferencesDto }: {
+    id: string;
+    libraryFileReferencesDto: LibraryFileReferencesDto;
+}, opts?: Oazapfts.RequestOpts) {
+    return oazapfts.ok(oazapfts.fetchJson<{
+        status: 200;
+        data: LibraryFileReferencesResponseDto;
+    }>(`/libraries/${encodeURIComponent(id)}/files/references`, oazapfts.json({
+        ...opts,
+        method: "POST",
+        body: libraryFileReferencesDto
+    })));
+}
+/**
  * Synchronize a removed external library file
  */
 export function syncFileRemove({ id, libraryFilePathDto }: {
@@ -6097,6 +6164,32 @@ export function syncFileRemove({ id, libraryFilePathDto }: {
         ...opts,
         method: "POST",
         body: libraryFilePathDto
+    })));
+}
+/**
+ * Synchronize a moved sidecar association
+ */
+export function syncSidecarMove({ id, librarySidecarMoveDto }: {
+    id: string;
+    librarySidecarMoveDto: LibrarySidecarMoveDto;
+}, opts?: Oazapfts.RequestOpts) {
+    return oazapfts.ok(oazapfts.fetchText(`/libraries/${encodeURIComponent(id)}/files/sidecars/move`, oazapfts.json({
+        ...opts,
+        method: "POST",
+        body: librarySidecarMoveDto
+    })));
+}
+/**
+ * Remove a quarantined sidecar association
+ */
+export function syncSidecarRemove({ id, librarySidecarRemoveDto }: {
+    id: string;
+    librarySidecarRemoveDto: LibrarySidecarRemoveDto;
+}, opts?: Oazapfts.RequestOpts) {
+    return oazapfts.ok(oazapfts.fetchText(`/libraries/${encodeURIComponent(id)}/files/sidecars/remove`, oazapfts.json({
+        ...opts,
+        method: "POST",
+        body: librarySidecarRemoveDto
     })));
 }
 /**

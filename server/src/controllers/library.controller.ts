@@ -5,8 +5,12 @@ import {
   CreateLibraryDto,
   LibraryFileMoveDto,
   LibraryFilePathDto,
+  LibraryFileReferencesDto,
+  LibraryFileReferencesResponseDto,
   LibraryResponseDto,
   LibraryScanDto,
+  LibrarySidecarMoveDto,
+  LibrarySidecarRemoveDto,
   LibraryStatsResponseDto,
   UpdateLibraryDto,
   ValidateLibraryDto,
@@ -146,6 +150,48 @@ export class LibraryController {
   })
   syncFileMove(@Param() { id }: UUIDParamDto, @Body() dto: LibraryFileMoveDto): Promise<void> {
     return this.service.syncFileMove(id, dto);
+  }
+
+  @Post(':id/files/references')
+  @Authenticated({ permission: Permission.LibraryUpdate, admin: true })
+  @HttpCode(HttpStatus.OK)
+  @Endpoint({
+    summary: 'Enumerate external library path references',
+    description:
+      'List original and sidecar references across all owners and libraries, including trash. The requested path must be inside the route library import paths. File management must be enabled. Restart enumeration on a 409 cursor conflict; pages are invalidated by concurrent database writes.',
+    history: new HistoryBuilder().added('v4.0.0').alpha('v4.0.0'),
+  })
+  getFileReferences(
+    @Param() { id }: UUIDParamDto,
+    @Body() dto: LibraryFileReferencesDto,
+  ): Promise<LibraryFileReferencesResponseDto> {
+    return this.service.getFileReferences(id, dto);
+  }
+
+  @Post(':id/files/sidecars/move')
+  @Authenticated({ permission: Permission.LibraryUpdate, admin: true })
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Endpoint({
+    summary: 'Synchronize a moved sidecar association',
+    description:
+      'Update only the retained sidecar association after moving its file. Requires a matching current asset snapshot, absent source and regular destination. Use the destination library route and sourceLibraryId after an original transfer. Never moves or deletes filesystem content.',
+    history: new HistoryBuilder().added('v4.0.0').alpha('v4.0.0'),
+  })
+  syncSidecarMove(@Param() { id }: UUIDParamDto, @Body() dto: LibrarySidecarMoveDto): Promise<void> {
+    return this.service.syncSidecarMove(id, dto);
+  }
+
+  @Post(':id/files/sidecars/remove')
+  @Authenticated({ permission: Permission.LibraryUpdate, admin: true })
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Endpoint({
+    summary: 'Remove a quarantined sidecar association',
+    description:
+      'Remove only the expected sidecar association after its file has been quarantined. Requires a matching current asset snapshot and absent original sidecar path. Never removes the asset, original file or any filesystem content.',
+    history: new HistoryBuilder().added('v4.0.0').alpha('v4.0.0'),
+  })
+  syncSidecarRemove(@Param() { id }: UUIDParamDto, @Body() dto: LibrarySidecarRemoveDto): Promise<void> {
+    return this.service.syncSidecarRemove(id, dto);
   }
 
   @Post(':id/scan')

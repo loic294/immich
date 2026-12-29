@@ -1,10 +1,17 @@
 import { Injectable } from '@nestjs/common';
 import { sql, type Insertable, type Kysely, type Selectable, type Updateable } from 'kysely';
+import { jsonObjectFrom } from 'kysely/helpers/postgres';
 import { InjectKysely } from 'nestjs-kysely';
 import { basename } from 'node:path';
+import z from 'zod';
 import { DummyValue, GenerateSql } from 'src/decorators.js';
 import { SystemConfig } from 'src/dtos/config.dto.js';
-import { LibraryStatsResponseDto } from 'src/dtos/library.dto.js';
+import {
+  LibraryAssetSnapshotDto,
+  LibraryFileReferencesDto,
+  LibraryFileReferencesResponseDto,
+  LibraryStatsResponseDto,
+} from 'src/dtos/library.dto.js';
 import {
   AlbumUserRole,
   AssetFileType,
@@ -17,6 +24,33 @@ import { DB } from 'src/schema/index.js';
 import { LibraryTable } from 'src/schema/tables/library.table.js';
 
 type MoveLibrary = Pick<Selectable<LibraryTable>, 'id' | 'ownerId' | 'importPaths' | 'exclusionPatterns'>;
+type SidecarOptions = {
+  library: MoveLibrary;
+  sourceLibrary: MoveLibrary;
+  fileId: string;
+  asset: LibraryAssetSnapshotDto;
+  sourcePath: string;
+  destinationPath?: string;
+  verifyFiles: () => Promise<void>;
+};
+const assetSnapshotColumns = [
+  'asset.id',
+  'asset.ownerId',
+  'asset.libraryId',
+  'asset.originalPath',
+  'asset.livePhotoVideoId',
+  'asset.stackId',
+  'asset.duplicateId',
+] as const;
+const referenceCursorSchema = z.object({
+  libraryId: z.uuid(),
+  path: z.string(),
+  recursive: z.boolean(),
+  snapshot: z.string(),
+  kind: z.enum(['asset', 'sidecar']),
+  id: z.uuid(),
+});
+
 type MoveAssetOptions = {
   sourceLibrary: MoveLibrary;
   destinationLibrary: MoveLibrary;
@@ -26,6 +60,7 @@ type MoveAssetOptions = {
   checksum: Buffer;
   fileModifiedAt: Date;
   fileManagement: SystemConfig['library']['fileManagement'];
+  preserveSidecars?: boolean;
 };
 type MoveAssetResult = { assetId: string; faceIds: string[]; detectFaces: boolean } | { error: string };
 
@@ -82,6 +117,210 @@ export class LibraryRepository {
       .where('library.id', '=', id)
       .returningAll()
       .executeTakeFirstOrThrow();
+  }
+
+  getFileReferences(
+    libraryId: string,
+    dto: LibraryFileReferencesDto,
+  ): Promise<LibraryFileReferencesResponseDto | { error: string }> {
+    return this.db
+      .transaction()
+      .setIsolationLevel('repeatable read')
+      .execute(async (tx) => {
+        const { snapshot } = await tx
+          .selectNoFrom(sql<string>`pg_current_snapshot()::text`.as('snapshot'))
+          .executeTakeFirstOrThrow();
+        let cursor: z.infer<typeof referenceCursorSchema> | undefined;
+        if (dto.cursor) {
+          try {
+            cursor = referenceCursorSchema.parse(JSON.parse(Buffer.from(dto.cursor, 'base64url').toString('utf8')));
+          } catch {
+            return { error: 'Invalid reference cursor; restart enumeration' };
+          }
+          if (
+            cursor.libraryId !== libraryId ||
+            cursor.path !== dto.path ||
+            cursor.recursive !== dto.recursive ||
+            cursor.snapshot !== snapshot
+          ) {
+            return { error: 'Reference cursor is stale or belongs to another query; restart enumeration' };
+          }
+        }
+        const limit = dto.limit ?? 250;
+        const prefix = dto.path.endsWith('/') ? dto.path : `${dto.path}/`;
+        const assets =
+          cursor?.kind === 'sidecar'
+            ? []
+            : await tx
+                .selectFrom('asset')
+                .select(assetSnapshotColumns)
+                .select(sql<boolean>`"asset"."deletedAt" is not null`.as('isTrashed'))
+                .where((eb) =>
+                  eb.or([
+                    eb('originalPath', '=', dto.path),
+                    ...(dto.recursive ? [sql<boolean>`starts_with(${eb.ref('originalPath')}, ${prefix})`] : []),
+                  ]),
+                )
+                .$if(!!cursor, (qb) => qb.where('asset.id', '>', cursor!.id))
+                .orderBy('asset.id')
+                .limit(limit + 1)
+                .execute();
+        const remaining = limit - Math.min(assets.length, limit);
+        const sidecars =
+          assets.length > limit
+            ? []
+            : await tx
+                .selectFrom('asset_file')
+                .select(['asset_file.id', 'asset_file.assetId', 'asset_file.path'])
+                .select((eb) =>
+                  jsonObjectFrom(
+                    eb
+                      .selectFrom('asset')
+                      .select(assetSnapshotColumns)
+                      .select(sql<boolean>`"asset"."deletedAt" is not null`.as('isTrashed'))
+                      .whereRef('asset.id', '=', 'asset_file.assetId'),
+                  )
+                    .$notNull()
+                    .as('asset'),
+                )
+                .where('asset_file.type', '=', AssetFileType.Sidecar)
+                .where((eb) =>
+                  eb.or([
+                    eb('path', '=', dto.path),
+                    ...(dto.recursive ? [sql<boolean>`starts_with(${eb.ref('path')}, ${prefix})`] : []),
+                  ]),
+                )
+                .$if(cursor?.kind === 'sidecar', (qb) => qb.where('asset_file.id', '>', cursor!.id))
+                .orderBy('asset_file.id')
+                .limit(remaining + 1)
+                .execute();
+        const hasMore = assets.length + sidecars.length > limit;
+        const pageAssets = assets.slice(0, limit);
+        const pageSidecars = sidecars.slice(0, remaining);
+        const lastSidecar = pageSidecars.at(-1);
+        const lastAsset = pageAssets.at(-1);
+        const nextCursor = hasMore
+          ? Buffer.from(
+              JSON.stringify({
+                libraryId,
+                path: dto.path,
+                recursive: dto.recursive,
+                snapshot,
+                kind: lastSidecar ? 'sidecar' : 'asset',
+                id: lastSidecar?.id ?? lastAsset!.id,
+              }),
+            ).toString('base64url')
+          : null;
+        return { assets: pageAssets, sidecars: pageSidecars, nextCursor };
+      });
+  }
+
+  syncSidecar(options: SidecarOptions): Promise<{ error: string } | { userIds: string[] }> {
+    const { library, sourceLibrary, asset: expected, fileId, sourcePath, destinationPath } = options;
+    return this.db.transaction().execute(async (tx) => {
+      const libraries = await tx
+        .selectFrom('library')
+        .selectAll()
+        .where('id', 'in', [library.id, sourceLibrary.id])
+        .orderBy('id')
+        .forUpdate()
+        .execute();
+      for (const previous of [library, sourceLibrary]) {
+        const current = libraries.find(({ id }) => id === previous.id);
+        if (
+          !current ||
+          current.deletedAt ||
+          current.ownerId !== previous.ownerId ||
+          JSON.stringify(current.importPaths) !== JSON.stringify(previous.importPaths) ||
+          JSON.stringify(current.exclusionPatterns) !== JSON.stringify(previous.exclusionPatterns)
+        ) {
+          return { error: 'Library settings changed; verify the libraries before retrying' };
+        }
+      }
+      await sql`lock table asset, asset_file in share row exclusive mode`.execute(tx);
+      const asset = await tx
+        .selectFrom('asset')
+        .selectAll()
+        .where('id', '=', expected.id)
+        .forUpdate()
+        .executeTakeFirst();
+      if (
+        !asset ||
+        !asset.isExternal ||
+        asset.libraryId !== library.id ||
+        asset.ownerId !== library.ownerId ||
+        asset.ownerId !== expected.ownerId ||
+        asset.libraryId !== expected.libraryId ||
+        asset.originalPath !== expected.originalPath ||
+        asset.livePhotoVideoId !== expected.livePhotoVideoId ||
+        asset.stackId !== expected.stackId ||
+        asset.duplicateId !== expected.duplicateId ||
+        !!asset.deletedAt !== expected.isTrashed
+      ) {
+        return { error: 'Asset identity or associations changed; no sidecar associations were modified' };
+      }
+      const file = await tx
+        .selectFrom('asset_file')
+        .selectAll()
+        .where('id', '=', fileId)
+        .forUpdate()
+        .executeTakeFirst();
+      if (
+        (file &&
+          (file.assetId !== expected.id ||
+            file.type !== AssetFileType.Sidecar ||
+            (file.path !== sourcePath && (!destinationPath || file.path !== destinationPath)))) ||
+        (!file && destinationPath)
+      ) {
+        return { error: 'Sidecar identity or path changed; no associations were modified' };
+      }
+      const paths = destinationPath ? [sourcePath, destinationPath] : [sourcePath];
+      const originalReference = await tx
+        .selectFrom('asset')
+        .select('id')
+        .where('originalPath', 'in', paths)
+        .executeTakeFirst();
+      const otherSidecar = await tx
+        .selectFrom('asset_file')
+        .select('id')
+        .where('type', '=', AssetFileType.Sidecar)
+        .where('id', '!=', fileId)
+        .where('path', 'in', paths)
+        .executeTakeFirst();
+      if (originalReference || otherSidecar) {
+        return { error: 'An original or another sidecar still references this path' };
+      }
+      await options.verifyFiles();
+      if (file) {
+        if (destinationPath) {
+          if (file.path !== destinationPath) {
+            await tx.updateTable('asset_file').set({ path: destinationPath }).where('id', '=', fileId).execute();
+          }
+        } else {
+          await tx.deleteFrom('asset_file').where('id', '=', fileId).execute();
+        }
+      }
+      const albumUsers = await tx
+        .selectFrom('album_asset')
+        .innerJoin('album_user', 'album_user.albumId', 'album_asset.albumId')
+        .select('album_user.userId')
+        .where('album_asset.assetId', '=', expected.id)
+        .execute();
+      const partners = await tx
+        .selectFrom('partner')
+        .select('sharedWithId')
+        .where('sharedById', '=', asset.ownerId)
+        .execute();
+      return {
+        userIds: [
+          ...new Set([
+            asset.ownerId,
+            ...albumUsers.map(({ userId }) => userId),
+            ...partners.map(({ sharedWithId }) => sharedWithId),
+          ]),
+        ],
+      };
+    });
   }
 
   moveAsset(options: MoveAssetOptions): Promise<MoveAssetResult> {
@@ -286,11 +525,13 @@ export class LibraryRepository {
         }
         await tx.insertInto('asset_audit').values({ assetId: source.id, ownerId: source.ownerId }).execute();
       }
-      await tx
-        .deleteFrom('asset_file')
-        .where('assetId', '=', source.id)
-        .where('type', '=', AssetFileType.Sidecar)
-        .execute();
+      if (!options.preserveSidecars) {
+        await tx
+          .deleteFrom('asset_file')
+          .where('assetId', '=', source.id)
+          .where('type', '=', AssetFileType.Sidecar)
+          .execute();
+      }
       await tx
         .updateTable('asset')
         .set({

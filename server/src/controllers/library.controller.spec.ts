@@ -22,60 +22,119 @@ describe(LibraryController.name, () => {
   });
 
   const id = factory.uuid();
+  const asset = {
+    id: factory.uuid(),
+    ownerId: factory.uuid(),
+    libraryId: id,
+    originalPath: '/mnt/photo.jpg',
+    livePhotoVideoId: null,
+    stackId: null,
+    duplicateId: null,
+    isTrashed: false,
+  };
 
-  describe.each(['add', 'remove', 'move'] as const)('POST /libraries/:id/files/%s authorization', (action) => {
-    const dto =
-      action === 'move'
-        ? { sourcePath: '/mnt/source.jpg', destinationPath: '/mnt/destination.jpg', destinationLibraryId: id }
-        : { path: '/mnt/photo.jpg' };
+  describe.each(['add', 'remove', 'move', 'references', 'sidecars/move', 'sidecars/remove'] as const)(
+    'POST /libraries/:id/files/%s authorization',
+    (action) => {
+      const dto = {
+        add: { path: '/mnt/photo.jpg' },
+        remove: { path: '/mnt/photo.jpg' },
+        move: { sourcePath: '/mnt/source.jpg', destinationPath: '/mnt/destination.jpg', destinationLibraryId: id },
+        references: { path: '/mnt', recursive: true, limit: 250 },
+        'sidecars/move': {
+          fileId: factory.uuid(),
+          asset,
+          sourcePath: '/mnt/source.xmp',
+          destinationPath: '/mnt/destination.xmp',
+          sourceLibraryId: id,
+        },
+        'sidecars/remove': { fileId: factory.uuid(), asset, path: '/mnt/source.xmp' },
+      }[action];
 
-    it.each([
-      { isAdmin: false, permissions: [Permission.All], status: 403 },
-      { isAdmin: false, permissions: [Permission.LibraryUpdate], status: 403 },
-      { isAdmin: true, permissions: [Permission.LibraryRead], status: 403 },
-      { isAdmin: true, permissions: [Permission.LibraryUpdate], status: 204 },
-      { isAdmin: true, permissions: [Permission.All], status: 204 },
-    ])('requires admin plus key permission: $isAdmin / $permissions', async ({ isAdmin, permissions, status }) => {
-      const { sut: auth, mocks } = newTestService(AuthService);
-      mocks.apiKey.getKey.mockResolvedValue(ApiKeyFactory.from({ permissions }).user({ isAdmin }).build());
-      ctx.authenticate.mockImplementation((request) => auth.authenticate(request));
-      service.syncFileAdd.mockResolvedValue();
-      service.syncFileRemove.mockResolvedValue();
-      service.syncFileMove.mockResolvedValue();
+      it.each([
+        { isAdmin: false, permissions: [Permission.All], status: 403 },
+        { isAdmin: false, permissions: [Permission.LibraryUpdate], status: 403 },
+        { isAdmin: true, permissions: [Permission.LibraryRead], status: 403 },
+        { isAdmin: true, permissions: [Permission.LibraryUpdate], status: 204 },
+        { isAdmin: true, permissions: [Permission.All], status: 204 },
+      ])('requires admin plus key permission: $isAdmin / $permissions', async ({ isAdmin, permissions, status }) => {
+        const { sut: auth, mocks } = newTestService(AuthService);
+        mocks.apiKey.getKey.mockResolvedValue(ApiKeyFactory.from({ permissions }).user({ isAdmin }).build());
+        ctx.authenticate.mockImplementation((request) => auth.authenticate(request));
+        service.syncFileAdd.mockResolvedValue();
+        service.syncFileRemove.mockResolvedValue();
+        service.syncFileMove.mockResolvedValue();
+        service.getFileReferences.mockResolvedValue({ assets: [], sidecars: [], nextCursor: null });
+        service.syncSidecarMove.mockResolvedValue();
+        service.syncSidecarRemove.mockResolvedValue();
 
-      const response = await request(ctx.getHttpServer())
-        .post(`/libraries/${id}/files/${action}`)
-        .set('x-api-key', 'test-key')
-        .send(dto);
+        const response = await request(ctx.getHttpServer())
+          .post(`/libraries/${id}/files/${action}`)
+          .set('x-api-key', 'test-key')
+          .send(dto);
 
-      expect(response.status).toBe(status);
-      const calls =
-        service.syncFileAdd.mock.calls.length +
-        service.syncFileRemove.mock.calls.length +
-        service.syncFileMove.mock.calls.length;
-      expect(calls).toBe(status === 204 ? 1 : 0);
-    });
-
-    it.each([false, true])('gates account sessions by admin status: %s', async (isAdmin) => {
-      const { sut: auth, mocks } = newTestService(AuthService);
-      const user = ApiKeyFactory.from().user({ isAdmin }).build().user;
-      mocks.session.getByToken.mockResolvedValue({
-        id: factory.uuid(),
-        updatedAt: new Date(),
-        user,
-        pinExpiresAt: null,
-        appVersion: null,
+        expect(response.status).toBe(status === 204 && action === 'references' ? 200 : status);
+        const calls =
+          service.syncFileAdd.mock.calls.length +
+          service.syncFileRemove.mock.calls.length +
+          service.syncFileMove.mock.calls.length +
+          service.getFileReferences.mock.calls.length +
+          service.syncSidecarMove.mock.calls.length +
+          service.syncSidecarRemove.mock.calls.length;
+        expect(calls).toBe(status === 204 ? 1 : 0);
       });
-      ctx.authenticate.mockImplementation((request) => auth.authenticate(request));
-      service.syncFileAdd.mockResolvedValue();
-      service.syncFileRemove.mockResolvedValue();
-      service.syncFileMove.mockResolvedValue();
-      const response = await request(ctx.getHttpServer())
-        .post(`/libraries/${id}/files/${action}`)
-        .set('Cookie', 'immich_access_token=test-token')
-        .send(dto);
-      expect(response.status).toBe(isAdmin ? 204 : 403);
-    });
+
+      it.each([false, true])('gates account sessions by admin status: %s', async (isAdmin) => {
+        const { sut: auth, mocks } = newTestService(AuthService);
+        const user = ApiKeyFactory.from().user({ isAdmin }).build().user;
+        mocks.session.getByToken.mockResolvedValue({
+          id: factory.uuid(),
+          updatedAt: new Date(),
+          user,
+          pinExpiresAt: null,
+          appVersion: null,
+        });
+        ctx.authenticate.mockImplementation((request) => auth.authenticate(request));
+        service.syncFileAdd.mockResolvedValue();
+        service.syncFileRemove.mockResolvedValue();
+        service.syncFileMove.mockResolvedValue();
+        service.getFileReferences.mockResolvedValue({ assets: [], sidecars: [], nextCursor: null });
+        service.syncSidecarMove.mockResolvedValue();
+        service.syncSidecarRemove.mockResolvedValue();
+        const response = await request(ctx.getHttpServer())
+          .post(`/libraries/${id}/files/${action}`)
+          .set('Cookie', 'immich_access_token=test-token')
+          .send(dto);
+        expect(response.status).toBe(isAdmin ? (action === 'references' ? 200 : 204) : 403);
+      });
+    },
+  );
+
+  it.each([
+    { path: '/mnt', recursive: true, limit: 0 },
+    { path: '/mnt', recursive: true, limit: 1001 },
+    { path: '/mnt', recursive: true, limit: 1.5 },
+    { path: '/mnt' },
+    { path: '/mnt', recursive: 'true' },
+  ])('rejects invalid reference pagination input: %j', async (dto) => {
+    const { status } = await request(ctx.getHttpServer()).post(`/libraries/${id}/files/references`).send(dto);
+    expect(status).toBe(400);
+    expect(service.getFileReferences).not.toHaveBeenCalled();
+  });
+
+  it.each(['move', 'remove'])('requires the complete expected asset snapshot for sidecar %s', async (action) => {
+    const { status } = await request(ctx.getHttpServer())
+      .post(`/libraries/${id}/files/sidecars/${action}`)
+      .send({
+        fileId: factory.uuid(),
+        asset: { id: asset.id },
+        path: '/mnt/a.xmp',
+        sourcePath: '/mnt/a.xmp',
+        destinationPath: '/mnt/b.xmp',
+      });
+    expect(status).toBe(400);
+    expect(service.syncSidecarMove).not.toHaveBeenCalled();
+    expect(service.syncSidecarRemove).not.toHaveBeenCalled();
   });
 
   describe('POST /libraries', () => {
